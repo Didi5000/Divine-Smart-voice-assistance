@@ -1,0 +1,1376 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <ArduinoJson.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Adafruit_NeoPixel.h>
+#include <SPI.h>
+#include <SD.h>
+#include <DHT.h>
+#include <driver/i2s.h>
+#include <time.h>
+#include <math.h>
+
+// ============================================================================
+// 1. USER CONFIGURATION (EDIT CREDENTIALS BEFORE UPLOADING)
+// ============================================================================
+const char* WIFI_SSID      = "Jesus is Lord";
+const char* WIFI_PASSWORD  = "ROBOTICS";
+const long  GMT_OFFSET_SEC = 3600;                           // WAT (UTC+1)
+
+// Groq (STT + LLM) — paste your active key (rotate any previously exposed key)
+const char* GROQ_API_HOST  = "api.groq.com";
+const char* GROQ_API_KEY   = "gsk_YOUR_GROQ_KEY_HERE";
+const char* STT_MODEL      = "whisper-large-v3-turbo";
+const char* STT_LANGUAGE   = "en";                           // "" for auto-detect
+const char* CHAT_MODEL     = "openai/gpt-oss-20b";           // or "openai/gpt-oss-120b"
+
+// Wit.ai (TTS) — paste your Server Access Token from Management -> Settings
+const char* WIT_API_HOST   = "api.wit.ai";
+const char* WIT_TTS_PATH   = "/synthesize?v=20240304";
+const char* WIT_API_TOKEN  = "YOUR_WIT_SERVER_ACCESS_TOKEN";
+const char* WIT_VOICE      = "wit$Rebecca";                  // No backslash in C++
+
+// ============================================================================
+// 2. HARDWARE PIN DEFINITIONS
+// ============================================================================
+#define RGB_PIN_1      48
+#define RGB_PIN_2      38
+#define BTN_PIN        7
+
+// INMP441 I2S Microphone
+#define MIC_WS         5
+#define MIC_SCK        4
+#define MIC_SD         6
+#define MIC_SHIFT      14        // +12 dB gain (prevents -32768 clipping vs 13)
+
+// HW-104 Amplifier via RC Filter (PDM TX)
+#define PDM_OUT_PIN    17
+
+// SSD1306 I2C OLED Display
+#define I2C_SDA        8
+#define I2C_SCL        9
+#define SCREEN_WIDTH   128
+#define SCREEN_HEIGHT  64
+
+// Micro SD Card (SPI)
+#define SPI_CS         10
+#define SPI_MOSI       11
+#define SPI_SCK        12
+#define SPI_MISO       13
+
+// DHT11 Sensor
+#define DHTPIN         18
+#define DHTTYPE        DHT11
+
+// ============================================================================
+// 3. AUDIO, TIMING & MEMORY CONFIGURATION
+// ============================================================================
+#define REC_RATE              16000
+#define PLAY_RATE             48000
+#define WAV_HEADER_SIZE       44
+#define MAX_REC_SECONDS       6
+#define MAX_REC_SAMPLES       (REC_RATE * MAX_REC_SECONDS)
+#define MAX_REC_BYTES         (MAX_REC_SAMPLES * 2)
+#define MAX_TTS_BYTES         (48000 * 2 * 16)               // ~1.46 MB in PSRAM
+#define CHUNK_FRAMES          256                            // 16 ms @ 16 kHz
+#define MIC_WARMUP_CHUNKS     4                              // 64 ms startup pop flush
+#define MIC_HPF_ALPHA         0.97f                          // ~76 Hz DC/rumble blocker
+#define MIN_REC_BYTES         ((uint32_t)(REC_RATE * 2 * 0.30f))
+
+#define WIFI_RETRY_MS         10000
+#define ENV_REFRESH_MS        30000
+#define MIN_DUAL_TLS_HEAP     55000
+
+// ============================================================================
+// 4. TYPES & GLOBALS
+// ============================================================================
+enum AssistantState {
+  STATE_BOOTING,
+  STATE_IDLE,
+  STATE_OFFLINE,
+  STATE_LISTENING,
+  STATE_THINKING,
+  STATE_SPEAKING,
+  STATE_ERROR
+};
+
+struct HttpResp {
+  int      statusCode = -1;
+  bool     isChunked  = false;
+  bool     closeAfter = false;
+  long     contentLen = -1;
+  uint32_t bytesRead  = 0;
+  String   text       = "";
+};
+
+uint8_t* recBuffer = nullptr;
+uint8_t* ttsBuffer = nullptr;
+int32_t  i2sRawFrames[CHUNK_FRAMES * 2];
+int16_t  chunkMono[CHUNK_FRAMES];
+
+// Microphone DSP & slot latching state
+float    hpfPrevX      = 0.0f;
+float    hpfPrevY      = 0.0f;
+uint8_t  activeMicSlot = 0;
+bool     micSlotLatched = false;
+
+// Last downloaded TTS clip metadata (supports 'p' replay & 'i' stats)
+const uint8_t* lastTtsDataPtr  = nullptr;
+uint32_t       lastTtsFrames   = 0;
+uint32_t       lastTtsRate     = 24000;
+uint16_t       lastTtsChannels = 1;
+String         lastTtsText     = "";
+
+// Hardware & network state
+bool     i2sInstalled      = false;
+bool     oledOK            = false;
+bool     sdAvailable       = false;
+uint8_t  oledAddr          = 0x3C;
+
+bool     wasWifiConnected  = false;
+bool     welcomeSpoken     = false;
+uint32_t lastWifiAttemptMs = 0;
+uint32_t lastEnvRefreshMs  = 0;
+float    cachedTempC       = NAN;
+float    cachedHumidity    = NAN;
+
+// Persistent TLS clients for HTTP/1.1 Keep-Alive
+WiFiClientSecure groqClient;
+WiFiClientSecure witClient;
+
+Adafruit_NeoPixel rgb48(1, RGB_PIN_1, NEO_GRB + NEO_KHZ800);
+Adafruit_NeoPixel rgb38(1, RGB_PIN_2, NEO_GRB + NEO_KHZ800);
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+DHT dht(DHTPIN, DHTTYPE);
+
+// Forward declarations
+bool speakResponse(const String& rawText, uint32_t* outDownloadMs = nullptr);
+
+// ============================================================================
+// 5. LED, OLED, TEXT, TIME, ENV & SD HELPERS
+// ============================================================================
+String sanitizeAscii(String s) {
+  s.replace("\xE2\x80\x99", "'");
+  s.replace("\xE2\x80\x98", "'");
+  s.replace("\xE2\x80\x9C", "\"");
+  s.replace("\xE2\x80\x9D", "\"");
+  s.replace("\xE2\x80\x94", "-");
+  s.replace("\xE2\x80\x93", "-");
+  s.replace("\xE2\x80\xAF", " ");
+  s.replace("\xC2\xA0", " ");
+  String out;
+  out.reserve(s.length());
+  for (size_t i = 0; i < s.length(); i++) {
+    uint8_t c = (uint8_t)s[i];
+    if (c >= 32 && c <= 126) out += (char)c;
+  }
+  out.trim();
+  return out;
+}
+
+bool keysConfigured() {
+  String g = GROQ_API_KEY;
+  String w = WIT_API_TOKEN;
+  bool gOK = g.startsWith("gsk_") && g != "gsk_YOUR_GROQ_KEY_HERE";
+  bool wOK = w.length() > 0 && w != "YOUR_WIT_SERVER_ACCESS_TOKEN";
+  return gOK && wOK;
+}
+
+void setLedState(AssistantState st) {
+  uint8_t r = 0, g = 0, b = 0;
+  switch (st) {
+    case STATE_BOOTING:   r = 90;  g = 0;   b = 110; break; // Purple
+    case STATE_IDLE:      r = 0;   g = 55;  b = 55;  break; // Dim Cyan
+    case STATE_OFFLINE:   r = 110; g = 50;  b = 0;   break; // Amber
+    case STATE_LISTENING: r = 0;   g = 0;   b = 170; break; // Blue
+    case STATE_THINKING:  r = 100; g = 0;   b = 140; break; // Violet
+    case STATE_SPEAKING:  r = 0;   g = 150; b = 0;   break; // Green
+    case STATE_ERROR:     r = 160; g = 0;   b = 0;   break; // Red
+  }
+  rgb48.setPixelColor(0, rgb48.Color(r, g, b));
+  rgb48.show();
+  rgb38.setPixelColor(0, rgb38.Color(r, g, b));
+  rgb38.show();
+}
+
+// Word-wrapped OLED renderer (21 chars/line, up to 6 lines below header)
+void showWrappedScreen(const String& header, const String& body) {
+  if (!oledOK) return;
+  display.clearDisplay();
+  display.setTextColor(WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println(header.substring(0, 21));
+  display.drawLine(0, 10, 128, 10, WHITE);
+
+  const int maxCols = 21;
+  const int maxLines = 6;
+  int lineIdx = 0;
+  int start = 0;
+  int n = body.length();
+
+  while (start < n && lineIdx < maxLines) {
+    int nl = body.indexOf('\n', start);
+    int segEnd = (nl >= 0) ? nl : n;
+    String line = body.substring(start, segEnd);
+
+    if (line.length() <= maxCols) {
+      display.setCursor(0, 14 + lineIdx * 8);
+      display.print(line);
+      lineIdx++;
+      start = segEnd + 1;
+    } else {
+      int cut = maxCols;
+      int sp = line.lastIndexOf(' ', maxCols);
+      if (sp > 0) cut = sp;
+      display.setCursor(0, 14 + lineIdx * 8);
+      display.print(line.substring(0, cut));
+      lineIdx++;
+      start += cut;
+      while (start < segEnd && body[start] == ' ') start++;
+    }
+  }
+  display.display();
+}
+
+String getCurrentDateTimeString() {
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo, 100)) return "";
+  char buf[64];
+  strftime(buf, sizeof(buf), "%A, %B %d, %Y, %I:%M %p", &timeinfo);
+  return String(buf);
+}
+
+String getShortClockString() {
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo, 50)) return "";
+  char buf[16];
+  strftime(buf, sizeof(buf), "%I:%M%p", &timeinfo);
+  return String(buf);
+}
+
+void refreshEnvCache(bool force) {
+  if (!force && (millis() - lastEnvRefreshMs < ENV_REFRESH_MS)) return;
+  lastEnvRefreshMs = millis();
+  float t = dht.readTemperature();
+  float h = dht.readHumidity();
+  if (!isnan(t)) cachedTempC = t;
+  if (!isnan(h)) cachedHumidity = h;
+}
+
+void showIdleScreen() {
+  refreshEnvCache(false);
+  String clk = getShortClockString();
+  String hdr = (WiFi.status() == WL_CONNECTED)
+                 ? (clk.length() ? "DIVINE  " + clk : "DIVINE - READY")
+                 : "DIVINE - OFFLINE";
+
+  String msg = "Hold button (GPIO 7)\nto speak.";
+  if (!keysConfigured()) {
+    msg = "Set GROQ_API_KEY &\nWIT_API_TOKEN first.";
+    setLedState(STATE_ERROR);
+  } else if (WiFi.status() != WL_CONNECTED) {
+    msg += "\nWi-Fi: CONNECTING...";
+    setLedState(STATE_OFFLINE);
+  } else {
+    setLedState(STATE_IDLE);
+  }
+
+  if (!isnan(cachedTempC) && !isnan(cachedHumidity)) {
+    msg += "\n\n" + String(cachedTempC, 1) + "C | " + String(cachedHumidity, 0) + "% RH";
+  }
+  showWrappedScreen(hdr, msg);
+}
+
+void logToSD(const String& question, const String& answer) {
+  if (!sdAvailable) return;
+  File f = SD.open("/history.txt", FILE_APPEND);
+  if (!f) return;
+  String ts = getCurrentDateTimeString();
+  if (ts.length()) f.println("[" + ts + "]");
+  f.println("User: " + question);
+  f.println("AI:   " + answer);
+  f.println("-------------------------");
+  f.close();
+}
+
+// ============================================================================
+// 6. NON-BLOCKING WI-FI & PERSISTENT HTTP/1.1 KEEP-ALIVE ENGINE
+// ============================================================================
+void maintainWiFi() {
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!wasWifiConnected) {
+      wasWifiConnected = true;
+      WiFi.setSleep(false);
+      Serial.printf("[NET] Connected! IP: %s | RSSI: %d dBm\n",
+                    WiFi.localIP().toString().c_str(), WiFi.RSSI());
+      configTime(GMT_OFFSET_SEC, 0, "pool.ntp.org", "time.nist.gov");
+
+      if (!welcomeSpoken && keysConfigured()) {
+        welcomeSpoken = true;
+        speakResponse("Welcome Divine");
+      }
+      showIdleScreen();
+    }
+    return;
+  }
+
+  if (wasWifiConnected) {
+    wasWifiConnected = false;
+    groqClient.stop();
+    witClient.stop();
+    Serial.println("[NET] Wi-Fi lost. Closed TLS sessions.");
+    showIdleScreen();
+  }
+
+  if (millis() - lastWifiAttemptMs >= WIFI_RETRY_MS) {
+    lastWifiAttemptMs = millis();
+    Serial.println("[NET] Reconnecting Wi-Fi (non-blocking)...");
+    WiFi.disconnect();
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  }
+}
+
+bool ensureTlsConnected(WiFiClientSecure& client, const char* host, WiFiClientSecure* otherToFree = nullptr) {
+  if (client.connected()) return true;
+  client.stop();
+  if (otherToFree && ESP.getFreeHeap() < MIN_DUAL_TLS_HEAP) {
+    otherToFree->stop();
+  }
+  client.setInsecure();
+  return client.connect(host, 443);
+}
+
+bool writeAll(WiFiClientSecure& client, const uint8_t* data, size_t len, uint32_t timeoutMs = 10000) {
+  size_t sent = 0;
+  uint32_t lastProgress = millis();
+  while (sent < len) {
+    size_t chunk = min((size_t)2048, len - sent);
+    size_t w = client.write(data + sent, chunk);
+    if (w > 0) {
+      sent += w;
+      lastProgress = millis();
+    } else if (!client.connected() || millis() - lastProgress > timeoutMs) {
+      return false;
+    } else {
+      delay(1);
+    }
+  }
+  return true;
+}
+
+bool readHttpResponse(WiFiClientSecure& client,
+                      HttpResp& out,
+                      uint8_t* binBuf,
+                      uint32_t maxBinBytes,
+                      uint32_t headerTimeoutMs = 15000,
+                      uint32_t bodyTimeoutMs = 8000) {
+  out = HttpResp();
+  String statusLine;
+  String line;
+  uint32_t deadline = millis() + headerTimeoutMs;
+  bool headersDone = false;
+
+  while ((client.connected() || client.available()) && millis() < deadline) {
+    if (client.available()) {
+      char c = (char)client.read();
+      deadline = millis() + headerTimeoutMs;
+      if (c == '\r') continue;
+      if (c == '\n') {
+        if (statusLine.length() == 0) {
+          statusLine = line;
+          int sp = statusLine.indexOf(' ');
+          if (sp > 0) out.statusCode = statusLine.substring(sp + 1).toInt();
+        } else if (line.length() == 0) {
+          headersDone = true;
+          break;
+        } else {
+          String low = line;
+          low.toLowerCase();
+          if (low.startsWith("content-length:")) {
+            out.contentLen = low.substring(15).toInt();
+          } else if (low.startsWith("transfer-encoding:") && low.indexOf("chunked") >= 0) {
+            out.isChunked = true;
+          } else if (low.startsWith("connection:") && low.indexOf("close") >= 0) {
+            out.closeAfter = true;
+          }
+        }
+        line = "";
+      } else {
+        line += c;
+      }
+    } else {
+      delay(1);
+    }
+  }
+
+  if (!headersDone || out.statusCode <= 0) {
+    out.closeAfter = true;
+    return false;
+  }
+
+  const bool useBin = (out.statusCode == 200 && binBuf != nullptr && maxBinBytes > 0);
+  const uint32_t maxTextBytes = 8192;
+  uint8_t tmp[2048];
+
+  auto storeBytes = [&](const uint8_t* src, size_t n) -> bool {
+    if (useBin) {
+      if (out.bytesRead + n > maxBinBytes) {
+        size_t fit = maxBinBytes - out.bytesRead;
+        if (fit > 0) {
+          memcpy(binBuf + out.bytesRead, src, fit);
+          out.bytesRead += fit;
+        }
+        out.closeAfter = true;
+        return false;
+      }
+      memcpy(binBuf + out.bytesRead, src, n);
+      out.bytesRead += n;
+      return true;
+    } else {
+      for (size_t i = 0; i < n && out.text.length() < maxTextBytes; i++) {
+        out.text += (char)src[i];
+      }
+      out.bytesRead += n;
+      return true;
+    }
+  };
+
+  uint32_t bodyDeadline = millis() + bodyTimeoutMs;
+
+  if (out.isChunked) {
+    while (millis() < bodyDeadline) {
+      String lenLine;
+      while (millis() < bodyDeadline) {
+        if (client.available()) {
+          char c = (char)client.read();
+          bodyDeadline = millis() + bodyTimeoutMs;
+          if (c == '\r') continue;
+          if (c == '\n') break;
+          lenLine += c;
+        } else if (!client.connected()) {
+          out.closeAfter = true;
+          return true;
+        } else {
+          delay(1);
+        }
+      }
+      lenLine.trim();
+      if (lenLine.length() == 0) continue;
+      int semi = lenLine.indexOf(';');
+      if (semi >= 0) lenLine = lenLine.substring(0, semi);
+      unsigned long chunkLen = strtoul(lenLine.c_str(), nullptr, 16);
+
+      if (chunkLen == 0) {
+        // Drain optional trailer lines + final CRLF so keep-alive stays clean
+        String trailer;
+        uint32_t tEnd = millis() + 1500;
+        while (millis() < tEnd) {
+          if (client.available()) {
+            char c = (char)client.read();
+            if (c == '\r') continue;
+            if (c == '\n') {
+              if (trailer.length() == 0) break;
+              trailer = "";
+            } else {
+              trailer += c;
+            }
+          } else if (!client.connected()) {
+            out.closeAfter = true;
+            break;
+          } else {
+            delay(1);
+          }
+        }
+        break;
+      }
+
+      uint32_t got = 0;
+      while (got < chunkLen && millis() < bodyDeadline) {
+        int avail = client.available();
+        if (avail > 0) {
+          size_t toRead = min((size_t)avail, min((size_t)sizeof(tmp), (size_t)(chunkLen - got)));
+          int r = client.read(tmp, toRead);
+          if (r > 0) {
+            bodyDeadline = millis() + bodyTimeoutMs;
+            got += r;
+            if (!storeBytes(tmp, (size_t)r)) return true;
+          }
+        } else if (!client.connected()) {
+          out.closeAfter = true;
+          return true;
+        } else {
+          delay(1);
+        }
+      }
+
+      // Consume CRLF trailing the chunk payload
+      uint32_t crlfEnd = millis() + 1500;
+      while (millis() < crlfEnd) {
+        if (client.available()) {
+          if ((char)client.read() == '\n') break;
+        } else if (!client.connected()) {
+          out.closeAfter = true;
+          break;
+        } else {
+          delay(1);
+        }
+      }
+    }
+  } else if (out.contentLen >= 0) {
+    uint32_t need = (uint32_t)out.contentLen;
+    if (useBin && need > maxBinBytes) {
+      out.closeAfter = true;
+      return false;
+    }
+    uint32_t got = 0;
+    while (got < need && millis() < bodyDeadline) {
+      int avail = client.available();
+      if (avail > 0) {
+        size_t toRead = min((size_t)avail, min((size_t)sizeof(tmp), (size_t)(need - got)));
+        int r = client.read(tmp, toRead);
+        if (r > 0) {
+          bodyDeadline = millis() + bodyTimeoutMs;
+          got += r;
+          if (!storeBytes(tmp, (size_t)r)) return true;
+        }
+      } else if (!client.connected()) {
+        out.closeAfter = true;
+        break;
+      } else {
+        delay(1);
+      }
+    }
+  } else {
+    // EOF-delimited body (server closes connection after sending)
+    out.closeAfter = true;
+    while ((client.connected() || client.available()) && millis() < bodyDeadline) {
+      int avail = client.available();
+      if (avail > 0) {
+        size_t toRead = min((size_t)avail, sizeof(tmp));
+        int r = client.read(tmp, toRead);
+        if (r > 0) {
+          bodyDeadline = millis() + bodyTimeoutMs;
+          if (!storeBytes(tmp, (size_t)r)) return true;
+        }
+      } else {
+        delay(1);
+      }
+    }
+  }
+
+  return true;
+}
+
+// ============================================================================
+// 7. CLEAN I2S DRIVERS (MIC RX & 48 kHz PDM TX)
+// ============================================================================
+void stopI2S() {
+  if (i2sInstalled) {
+    i2s_driver_uninstall(I2S_NUM_0);
+    i2sInstalled = false;
+  }
+}
+
+bool startMicI2S() {
+  stopI2S();
+  i2s_config_t rx_config = {
+    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
+    .sample_rate = REC_RATE,
+    .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,
+    .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
+    .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+    .dma_buf_count = 4,
+    .dma_buf_len = 512,
+    .use_apll = false,
+    .tx_desc_auto_clear = false,
+    .fixed_mclk = 0
+  };
+  i2s_pin_config_t rx_pins = {
+    .bck_io_num = MIC_SCK,
+    .ws_io_num = MIC_WS,
+    .data_out_num = I2S_PIN_NO_CHANGE,
+    .data_in_num = MIC_SD
+  };
+  if (i2s_driver_install(I2S_NUM_0, &rx_config, 0, NULL) != ESP_OK) return false;
+  if (i2s_set_pin(I2S_NUM_0, &rx_pins) != ESP_OK) return false;
+  i2sInstalled = true;
+  hpfPrevX = 0.0f;
+  hpfPrevY = 0.0f;
+  micSlotLatched = false;
+  return true;
+}
+
+bool startSpeakerPDM() {
+  stopI2S();
+  i2s_config_t tx_config = {
+    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX | I2S_MODE_PDM),
+    .sample_rate = PLAY_RATE,
+    .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
+    .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
+    .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+    .dma_buf_count = 8,
+    .dma_buf_len = 512,
+    .use_apll = false,
+    .tx_desc_auto_clear = true,
+    .fixed_mclk = 0
+  };
+  i2s_pin_config_t tx_pins = {
+    .bck_io_num = I2S_PIN_NO_CHANGE,
+    .ws_io_num = I2S_PIN_NO_CHANGE,
+    .data_out_num = PDM_OUT_PIN,
+    .data_in_num = I2S_PIN_NO_CHANGE
+  };
+  if (i2s_driver_install(I2S_NUM_0, &tx_config, 0, NULL) != ESP_OK) return false;
+  if (i2s_set_pin(I2S_NUM_0, &tx_pins) != ESP_OK) return false;
+  i2sInstalled = true;
+  return true;
+}
+
+void playTone(float freqHz, int durationMs, int16_t amp = 14000) {
+  int total = (PLAY_RATE * durationMs) / 1000;
+  size_t written = 0;
+  int16_t outBuf[256];
+  int idx = 0;
+for (int i = 0; i < total; i++) {
+    outBuf[idx++] = (int16_t)(sinf(2.0f * PI * freqHz * i / PLAY_RATE) * amp);
+    if (idx == 256) {
+      i2s_write(I2S_NUM_0, outBuf, sizeof(outBuf), &written, portMAX_DELAY);
+      idx = 0;
+    }
+  }
+  if (idx > 0) i2s_write(I2S_NUM_0, outBuf, idx * sizeof(int16_t), &written, portMAX_DELAY);
+}
+
+void playStartupChime() {
+  if (!startSpeakerPDM()) return;
+  playTone(523.25f, 110, 13000); // C5
+  playTone(659.25f, 110, 13000); // E5
+  playTone(783.99f, 150, 13000); // G5
+  int16_t zeros[256] = {0};
+  size_t written = 0;
+  for (int i = 0; i < 12; i++) i2s_write(I2S_NUM_0, zeros, sizeof(zeros), &written, portMAX_DELAY);
+  i2s_zero_dma_buffer(I2S_NUM_0);
+  stopI2S();
+}
+
+// Flushes INMP441 startup pop & latches whichever I2S slot (L or R) is wired
+void warmupMicAndLatchSlot() {
+  int64_t energyL = 0;
+  int64_t energyR = 0;
+  for (int k = 0; k < MIC_WARMUP_CHUNKS; k++) {
+    size_t bytesRead = 0;
+    if (i2s_read(I2S_NUM_0, i2sRawFrames, sizeof(i2sRawFrames), &bytesRead, pdMS_TO_TICKS(50)) == ESP_OK) {
+      uint32_t frames = bytesRead / (2 * sizeof(int32_t));
+      for (uint32_t i = 0; i < frames; i++) {
+        energyL += abs(i2sRawFrames[i * 2]     >> MIC_SHIFT);
+        energyR += abs(i2sRawFrames[i * 2 + 1] >> MIC_SHIFT);
+      }
+    }
+  }
+  if (energyL + energyR > 0) {
+    activeMicSlot = (energyR > energyL) ? 1 : 0;
+    micSlotLatched = true;
+  } else {
+    micSlotLatched = false;
+  }
+  hpfPrevX = 0.0f;
+  hpfPrevY = 0.0f;
+}
+
+uint32_t readMicChunkFiltered(int16_t* dest, uint32_t maxFrames, int32_t* outAvgAbs, int32_t* outPeak) {
+  if (maxFrames > CHUNK_FRAMES) maxFrames = CHUNK_FRAMES;
+  size_t bytesRead = 0;
+  esp_err_t err = i2s_read(I2S_NUM_0, i2sRawFrames, maxFrames * 2 * sizeof(int32_t), &bytesRead, pdMS_TO_TICKS(50));
+  if (err != ESP_OK || bytesRead == 0) {
+    if (outAvgAbs) *outAvgAbs = 0;
+    if (outPeak) *outPeak = 0;
+    return 0;
+  }
+
+  uint32_t gotFrames = bytesRead / (2 * sizeof(int32_t));
+  int64_t sumAbs = 0;
+  int32_t peak = 0;
+
+  for (uint32_t i = 0; i < gotFrames; i++) {
+    int32_t s;
+    if (micSlotLatched) {
+      s = i2sRawFrames[i * 2 + activeMicSlot] >> MIC_SHIFT;
+    } else {
+      int32_t s0 = i2sRawFrames[i * 2]     >> MIC_SHIFT;
+      int32_t s1 = i2sRawFrames[i * 2 + 1] >> MIC_SHIFT;
+      s = (abs(s0) >= abs(s1)) ? s0 : s1;
+    }
+
+    // 1st-order DC-blocking high-pass filter (~76 Hz cutoff @ 16 kHz)
+    float x = (float)s;
+    float y = x - hpfPrevX + MIC_HPF_ALPHA * hpfPrevY;
+    hpfPrevX = x;
+    hpfPrevY = y;
+
+    int32_t clean = (int32_t)y;
+    if (clean > 32767) clean = 32767;
+    if (clean < -32768) clean = -32768;
+    dest[i] = (int16_t)clean;
+
+    int32_t a = abs(clean);
+    sumAbs += a;
+    if (a > peak) peak = a;
+  }
+
+  if (outAvgAbs) *outAvgAbs = (gotFrames > 0) ? (int32_t)(sumAbs / gotFrames) : 0;
+  if (outPeak) *outPeak = peak;
+  return gotFrames;
+}
+float normalizeCapturedPcm(int16_t* pcm, uint32_t samples, int32_t rawPeak) {
+  // Only boost audible speech that is below target; leave silence and loud peaks alone
+  if (rawPeak <= 400 || rawPeak >= 24000) return 1.0f;
+  float gain = 26000.0f / (float)rawPeak;
+  if (gain > 3.5f) gain = 3.5f;
+  if (gain <= 1.05f) return 1.0f;
+
+  for (uint32_t i = 0; i < samples; i++) {
+    int32_t v = (int32_t)(pcm[i] * gain);
+    if (v > 32767) v = 32767;
+    if (v < -32768) v = -32768;
+    pcm[i] = (int16_t)v;
+  }
+  return gain;
+}
+
+void writeWavHeader(uint8_t* header, uint32_t dataSize) {
+  uint32_t fileSize = dataSize + 36;
+  uint32_t byteRate = REC_RATE * 2;
+  uint32_t subchunk1Size = 16;
+  uint16_t audioFormat = 1, numChannels = 1, blockAlign = 2, bitsPerSample = 16;
+  uint32_t sampleRate = REC_RATE;
+
+  memcpy(header + 0,  "RIFF", 4);
+  memcpy(header + 4,  &fileSize, 4);
+  memcpy(header + 8,  "WAVEfmt ", 8);
+  memcpy(header + 16, &subchunk1Size, 4);
+  memcpy(header + 20, &audioFormat, 2);
+  memcpy(header + 22, &numChannels, 2);
+  memcpy(header + 24, &sampleRate, 4);
+  memcpy(header + 28, &byteRate, 4);
+  memcpy(header + 32, &blockAlign, 2);
+  memcpy(header + 34, &bitsPerSample, 2);
+  memcpy(header + 36, "data", 4);
+  memcpy(header + 40, &dataSize, 4);
+}
+
+// ============================================================================
+// 8. PUSH-TO-TALK RECORDING
+// ============================================================================
+uint32_t recordManualHold(int32_t* outRawPeak) {
+  if (outRawPeak) *outRawPeak = 0;
+  if (!startMicI2S()) {
+    Serial.println("[MIC] I2S RX driver failed.");
+    return 0;
+  }
+
+  setLedState(STATE_LISTENING);
+  showWrappedScreen("LISTENING...", "Speak clearly.\nRelease button when\ndone.");
+  warmupMicAndLatchSlot();
+
+  int16_t* out = (int16_t*)(recBuffer + WAV_HEADER_SIZE);
+  uint32_t samples = 0;
+  int32_t rawPeak = 0;
+  int32_t chunkPeak = 0;
+
+  while (digitalRead(BTN_PIN) == LOW && samples < MAX_REC_SAMPLES) {
+    uint32_t got = readMicChunkFiltered(chunkMono, CHUNK_FRAMES, nullptr, &chunkPeak);
+    if (got == 0) continue;
+    uint32_t toCopy = min(got, MAX_REC_SAMPLES - samples);
+    memcpy(out + samples, chunkMono, toCopy * sizeof(int16_t));
+    if (chunkPeak > rawPeak) rawPeak = chunkPeak;
+    samples += toCopy;
+  }
+  stopI2S();
+
+  float normGain = normalizeCapturedPcm(out, samples, rawPeak);
+  uint32_t pcmBytes = samples * sizeof(int16_t);
+  writeWavHeader(recBuffer, pcmBytes);
+
+  if (outRawPeak) *outRawPeak = rawPeak;
+  Serial.printf("[MIC] %.2fs (%lu B) | Slot:%s | RawPeak:%ld | Norm:%.2fx\n",
+                (float)samples / REC_RATE, pcmBytes,
+                micSlotLatched ? (activeMicSlot ? "R" : "L") : "auto",
+                rawPeak, normGain);
+  return pcmBytes;
+}
+
+// ============================================================================
+// 9. API CLIENT: GROQ STT & CHAT (KEEP-ALIVE) + WIT.AI WAV TTS (KEEP-ALIVE)
+// ============================================================================
+String speechToText(uint32_t totalWavBytes) {
+  if (WiFi.status() != WL_CONNECTED) return "";
+
+  const String boundary = "----ESP32S3GroqBoundary";
+  String head = "--" + boundary + "\r\n"
+                "Content-Disposition: form-data; name=\"model\"\r\n\r\n" + String(STT_MODEL) + "\r\n"
+                "--" + boundary + "\r\n"
+                "Content-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n"
+                "--" + boundary + "\r\n"
+                "Content-Disposition: form-data; name=\"temperature\"\r\n\r\n0\r\n";
+  if (strlen(STT_LANGUAGE) > 0) {
+    head += "--" + boundary + "\r\n"
+            "Content-Disposition: form-data; name=\"language\"\r\n\r\n" + String(STT_LANGUAGE) + "\r\n";
+  }
+  head += "--" + boundary + "\r\n"
+          "Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n"
+          "Content-Type: audio/wav\r\n\r\n";
+  const String tail = "\r\n--" + boundary + "--\r\n";
+  uint32_t contentLen = head.length() + totalWavBytes + tail.length();
+
+  String reqHdr = "POST /openai/v1/audio/transcriptions HTTP/1.1\r\n"
+                  "Host: " + String(GROQ_API_HOST) + "\r\n"
+                  "Authorization: Bearer " + String(GROQ_API_KEY) + "\r\n"
+                  "Content-Type: multipart/form-data; boundary=" + boundary + "\r\n"
+                  "Content-Length: " + String(contentLen) + "\r\n"
+                  "Connection: keep-alive\r\n\r\n";
+
+  HttpResp resp;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    if (!ensureTlsConnected(groqClient, GROQ_API_HOST, &witClient)) {
+      Serial.println("[STT] TLS connect failed.");
+      return "";
+    }
+    bool ok = writeAll(groqClient, (const uint8_t*)reqHdr.c_str(), reqHdr.length()) &&
+              writeAll(groqClient, (const uint8_t*)head.c_str(), head.length()) &&
+              writeAll(groqClient, recBuffer, totalWavBytes) &&
+              writeAll(groqClient, (const uint8_t*)tail.c_str(), tail.length());
+
+    if (ok && readHttpResponse(groqClient, resp, nullptr, 0, 15000, 6000)) {
+      if (resp.closeAfter) groqClient.stop();
+      break;
+    }
+    groqClient.stop(); // Reconnect once if keep-alive socket went stale
+  }
+
+  if (resp.statusCode != 200) {
+    Serial.printf("[STT] HTTP %d: %s\n", resp.statusCode, resp.text.c_str());
+    return "";
+  }
+
+  int j0 = resp.text.indexOf('{');
+  int j1 = resp.text.lastIndexOf('}');
+  if (j0 < 0 || j1 <= j0) return "";
+
+  JsonDocument doc;
+  if (deserializeJson(doc, resp.text.substring(j0, j1 + 1)) == DeserializationError::Ok) {
+    if (!doc["text"].isNull()) {
+      String txt = doc["text"].as<String>();
+      txt.trim();
+      return txt;
+    }
+  }
+  Serial.println("[STT] JSON parse error.");
+  return "";
+}
+String askAssistant(const String& userPrompt) {
+  if (WiFi.status() != WL_CONNECTED) return "Wi-Fi is disconnected.";
+
+  String nowStr = getCurrentDateTimeString();
+  String sysPrompt = "You are Divine, a concise smart home voice assistant. Answer in 1 or 2 natural sentences under 180 characters total. Use plain ASCII only, no markdown or emojis. ";
+  if (nowStr.length() > 0) sysPrompt += "Current date and time: " + nowStr + ". ";
+  if (!isnan(cachedTempC) && !isnan(cachedHumidity)) {
+    sysPrompt += "Room sensor: " + String(cachedTempC, 1) + " C, " + String(cachedHumidity, 0) + "% humidity.";
+  }
+
+  JsonDocument reqDoc;
+  reqDoc["model"] = CHAT_MODEL;
+  reqDoc["max_completion_tokens"] = 512;
+  reqDoc["reasoning_effort"] = "low";
+  reqDoc["temperature"] = 0.4;
+  JsonArray msgs = reqDoc["messages"].to<JsonArray>();
+  JsonObject sMsg = msgs.add<JsonObject>();
+  sMsg["role"] = "system";
+  sMsg["content"] = sysPrompt;
+  JsonObject uMsg = msgs.add<JsonObject>();
+  uMsg["role"] = "user";
+  uMsg["content"] = userPrompt;
+
+  String payload;
+  serializeJson(reqDoc, payload);
+
+  String reqHdr = "POST /openai/v1/chat/completions HTTP/1.1\r\n"
+                  "Host: " + String(GROQ_API_HOST) + "\r\n"
+                  "Authorization: Bearer " + String(GROQ_API_KEY) + "\r\n"
+                  "Content-Type: application/json\r\n"
+                  "Content-Length: " + String(payload.length()) + "\r\n"
+                  "Connection: keep-alive\r\n\r\n";
+
+  HttpResp resp;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    if (!ensureTlsConnected(groqClient, GROQ_API_HOST, &witClient)) {
+      return "I cannot reach the server right now.";
+    }
+    bool ok = writeAll(groqClient, (const uint8_t*)reqHdr.c_str(), reqHdr.length()) &&
+              writeAll(groqClient, (const uint8_t*)payload.c_str(), payload.length());
+
+    if (ok && readHttpResponse(groqClient, resp, nullptr, 0, 15000, 6000)) {
+      if (resp.closeAfter) groqClient.stop();
+      break;
+    }
+    groqClient.stop();
+  }
+
+  if (resp.statusCode == 200) {
+    JsonDocument resDoc;
+    if (deserializeJson(resDoc, resp.text) == DeserializationError::Ok) {
+      if (!resDoc["choices"][0]["message"]["content"].isNull()) {
+        String out = sanitizeAscii(resDoc["choices"][0]["message"]["content"].as<String>());
+        if (out.length() > 0) return out;
+      }
+    }
+  } else {
+    Serial.printf("[LLM] HTTP %d: %s\n", resp.statusCode, resp.text.c_str());
+  }
+  return "Sorry, I had trouble answering that.";
+}
+
+inline int16_t readWavMonoSample(const uint8_t* data, uint32_t frameIdx, uint16_t numChannels) {
+  int16_t s = 0;
+  memcpy(&s, data + (frameIdx * numChannels * 2), sizeof(int16_t));
+  return s;
+}
+
+void playLastTts() {
+  if (!lastTtsDataPtr || lastTtsFrames < 2) {
+    Serial.println("[TTS] No stored clip to replay.");
+    return;
+  }
+
+  // Scan peak for gentle leveling (softer clamp keeps Wit.ai voice natural)
+  int32_t maxPeak = 1;
+  for (uint32_t j = 0; j < lastTtsFrames; j++) {
+    int32_t a = abs((int32_t)readWavMonoSample(lastTtsDataPtr, j, lastTtsChannels));
+    if (a > maxPeak) maxPeak = a;
+  }
+
+  float preGain = (1.8f * 32768.0f) / (float)maxPeak;
+  if (preGain < 1.0f) preGain = 1.0f;
+  if (preGain > 3.0f) preGain = 3.0f;
+  const float outScale = 31500.0f;
+
+  setLedState(STATE_SPEAKING);
+  showWrappedScreen("DIVINE:", lastTtsText);
+  Serial.printf("[TTS] Playing %.2fs | %lu Hz | Peak:%ld | Gain:%.2fx\n",
+                (float)lastTtsFrames / lastTtsRate, lastTtsRate, maxPeak, preGain);
+
+  if (startSpeakerPDM()) {
+    float step = (float)lastTtsRate / (float)PLAY_RATE;
+    uint32_t estOutSamples = (uint32_t)((float)lastTtsFrames / step);
+    const uint32_t fadeSamples = PLAY_RATE / 200; // 5 ms click-free fade
+    uint32_t outIdx = 0;
+    uint32_t idx = 0;
+    float frac = 0.0f;
+    float ttsDc = 0.0f;
+
+    int16_t outBuf[256];
+    int outCount = 0;
+    size_t written = 0;
+
+    while (idx + 1 < lastTtsFrames) {
+      int16_t s0 = readWavMonoSample(lastTtsDataPtr, idx, lastTtsChannels);
+      int16_t s1 = readWavMonoSample(lastTtsDataPtr, idx + 1, lastTtsChannels);
+      float interp = s0 + (s1 - s0) * frac;
+
+      ttsDc = 0.995f * ttsDc + 0.005f * interp;
+      float x = ((interp - ttsDc) / 32768.0f) * preGain;
+      float comp = x / (1.0f + fabsf(x));
+
+      float fade = 1.0f;
+      if (outIdx < fadeSamples) {
+        fade = (float)outIdx / (float)fadeSamples;
+      } else if (estOutSamples > outIdx && (estOutSamples - outIdx) < fadeSamples) {
+        fade = (float)(estOutSamples - outIdx) / (float)fadeSamples;
+      }
+
+      int32_t scaled = (int32_t)(comp * outScale * fade);
+      if (scaled > 32767) scaled = 32767;
+      if (scaled < -32768) scaled = -32768;
+
+      outBuf[outCount++] = (int16_t)scaled;
+      if (outCount == 256) {
+        i2s_write(I2S_NUM_0, outBuf, sizeof(outBuf), &written, portMAX_DELAY);
+        outCount = 0;
+      }
+
+      outIdx++;
+      frac += step;
+      uint32_t adv = (uint32_t)frac;
+      idx += adv;
+      frac -= (float)adv;
+    }
+
+    if (outCount > 0) {
+      i2s_write(I2S_NUM_0, outBuf, outCount * sizeof(int16_t), &written, portMAX_DELAY);
+    }
+
+    // Drain DMA tail cleanly (~245 ms silence)
+    int16_t zeros[256] = {0};
+    int silenceChunks = (PLAY_RATE / 4) / 256;
+    for (int i = 0; i < silenceChunks; i++) {
+      i2s_write(I2S_NUM_0, zeros, sizeof(zeros), &written, portMAX_DELAY);
+    }
+    i2s_zero_dma_buffer(I2S_NUM_0);
+    stopI2S();
+  }
+}
+
+bool speakResponse(const String& rawText, uint32_t* outDownloadMs) {
+  if (outDownloadMs) *outDownloadMs = 0;
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  String textToSpeak = sanitizeAscii(rawText);
+  if (textToSpeak.length() == 0) return false;
+
+  if (textToSpeak.length() > 280) {
+    textToSpeak = textToSpeak.substring(0, 280);
+    int lastSpace = textToSpeak.lastIndexOf(' ');
+    if (lastSpace > 180) textToSpeak = textToSpeak.substring(0, lastSpace);
+  }
+JsonDocument ttsReq;
+  ttsReq["q"]     = textToSpeak;
+  ttsReq["voice"] = WIT_VOICE;
+
+  String payload;
+  serializeJson(ttsReq, payload);
+
+  String reqHdr = "POST " + String(WIT_TTS_PATH) + " HTTP/1.1\r\n"
+                  "Host: " + String(WIT_API_HOST) + "\r\n"
+                  "Authorization: Bearer " + String(WIT_API_TOKEN) + "\r\n"
+                  "Content-Type: application/json\r\n"
+                  "Accept: audio/wav\r\n"
+                  "Content-Length: " + String(payload.length()) + "\r\n"
+                  "Connection: keep-alive\r\n\r\n";
+
+  uint32_t t0 = millis();
+  HttpResp resp;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    if (!ensureTlsConnected(witClient, WIT_API_HOST, &groqClient)) {
+      Serial.println("[TTS] TLS connect failed.");
+      return false;
+    }
+    bool ok = writeAll(witClient, (const uint8_t*)reqHdr.c_str(), reqHdr.length()) &&
+              writeAll(witClient, (const uint8_t*)payload.c_str(), payload.length());
+
+    if (ok && readHttpResponse(witClient, resp, ttsBuffer, MAX_TTS_BYTES, 15000, 8000)) {
+      if (resp.closeAfter) witClient.stop();
+      break;
+    }
+    witClient.stop();
+  }
+  if (outDownloadMs) *outDownloadMs = millis() - t0;
+
+  if (resp.statusCode != 200) {
+    Serial.printf("[TTS] Wit.ai HTTP %d: %s\n", resp.statusCode, resp.text.c_str());
+    return false;
+  }
+
+  if (resp.bytesRead <= WAV_HEADER_SIZE || memcmp(ttsBuffer, "RIFF", 4) != 0) {
+    Serial.printf("[TTS] Invalid WAV (%lu B)\n", resp.bytesRead);
+    return false;
+  }
+
+  uint16_t audioFormat = 1, numChannels = 1, bitsPerSample = 16;
+  uint32_t wavSampleRate = 24000;
+  memcpy(&audioFormat,   ttsBuffer + 20, 2);
+  memcpy(&numChannels,   ttsBuffer + 22, 2);
+  memcpy(&wavSampleRate, ttsBuffer + 24, 4);
+  memcpy(&bitsPerSample, ttsBuffer + 34, 2);
+
+  if (numChannels == 0 || numChannels > 2) numChannels = 1;
+  if (wavSampleRate < 8000 || wavSampleRate > 48000) wavSampleRate = 24000;
+
+  uint32_t dataOffset = 44;
+  uint32_t chunkDataSize = resp.bytesRead - 44;
+  uint32_t pos = 12;
+  while (pos + 8 <= resp.bytesRead) {
+    uint32_t cidSz = 0;
+    memcpy(&cidSz, ttsBuffer + pos + 4, 4);
+    if (memcmp(ttsBuffer + pos, "data", 4) == 0) {
+      dataOffset = pos + 8;
+      chunkDataSize = cidSz;
+      break;
+    }
+    if (cidSz == 0 || cidSz > resp.bytesRead - (pos + 8)) break;
+    uint32_t stepBytes = 8 + cidSz + (cidSz & 1);
+    if (stepBytes > resp.bytesRead - pos) break;
+    pos += stepBytes;
+  }
+
+  if (audioFormat != 1 || bitsPerSample != 16 || resp.bytesRead <= dataOffset) {
+    Serial.printf("[TTS] Unsupported WAV: fmt=%u bits=%u\n", audioFormat, bitsPerSample);
+    return false;
+  }
+
+  uint32_t availBytes = resp.bytesRead - dataOffset;
+  if (chunkDataSize > 0 && chunkDataSize < availBytes) availBytes = chunkDataSize;
+
+  lastTtsDataPtr  = ttsBuffer + dataOffset;
+  lastTtsFrames   = availBytes / (numChannels * 2);
+  lastTtsRate     = wavSampleRate;
+  lastTtsChannels = numChannels;
+  lastTtsText     = textToSpeak;
+
+  playLastTts();
+  return true;
+}
+
+void handleVoiceInteraction() {
+  int32_t rawPeak = 0;
+  uint32_t pcmBytes = recordManualHold(&rawPeak);
+
+  if (pcmBytes < MIN_REC_BYTES) {
+    setLedState(STATE_ERROR);
+    showWrappedScreen("TOO SHORT", "Hold GPIO 7 while\nspeaking.");
+    delay(700);
+    showIdleScreen();
+    return;
+  }
+
+  setLedState(STATE_THINKING);
+  showWrappedScreen("THINKING...", "Transcribing...");
+
+  uint32_t t0 = millis();
+  String question = speechToText(pcmBytes + WAV_HEADER_SIZE);
+  uint32_t sttMs = millis() - t0;
+
+  if (question.length() <= 1) {
+    setLedState(STATE_ERROR);
+    showWrappedScreen("NO SPEECH", "Try speaking closer\nto the mic.");
+    delay(1200);
+    showIdleScreen();
+    return;
+  }
+
+  Serial.println("[YOU] " + question);
+  showWrappedScreen("YOU:", question);
+
+  uint32_t t1 = millis();
+  String answer = askAssistant(question);
+  uint32_t llmMs = millis() - t1;
+  Serial.println("[AI]  " + answer);
+
+  uint32_t ttsDlMs = 0;
+  bool spoke = speakResponse(answer, &ttsDlMs);
+  Serial.printf("[TIMING] STT:%lums | LLM:%lums | TTS_DL:%lums | Wait:%lums\n",
+                sttMs, llmMs, ttsDlMs, sttMs + llmMs + ttsDlMs);
+
+  if (!spoke) {
+    showWrappedScreen("DIVINE:", answer);
+    delay(3000);
+  }
+  // Write to SD AFTER audio finishes so SD latency never delays the reply
+  logToSD(question, answer);
+  showIdleScreen();
+}
+
+// ============================================================================
+// 10. SERIAL DIAGNOSTICS & COMMANDS
+// ============================================================================
+void runStatusAudit() {
+  refreshEnvCache(true);
+  Serial.println("\n========== SYSTEM AUDIT ==========");
+  Serial.printf("[NET]   %s (%s | RSSI: %d dBm)\n",
+                (WiFi.status() == WL_CONNECTED) ? "PASS" : "CONNECTING",
+                WiFi.localIP().toString().c_str(), WiFi.RSSI());
+  Serial.printf("[KEYS]  %s\n", keysConfigured() ? "PASS" : "FAIL (edit placeholders)");
+  Serial.printf("[HEAP]  %u B SRAM | %u B PSRAM\n", ESP.getFreeHeap(), ESP.getFreePsram());
+  Serial.printf("[OLED]  %s (0x%02X @ 400kHz)\n", oledOK ? "PASS" : "FAIL", oledAddr);
+  Serial.printf("[SD]    %s\n", sdAvailable ? "PASS" : "WARN (not mounted)");
+  if (!isnan(cachedTempC) && !isnan(cachedHumidity)) {
+    Serial.printf("[DHT11] PASS (%.1f C, %.0f%%)\n", cachedTempC, cachedHumidity);
+  } else {
+    Serial.println("[DHT11] FAIL (check GPIO 18)");
+  }
+  Serial.printf("[BTN]   %s (GPIO %d = %s)\n",
+                (digitalRead(BTN_PIN) == HIGH) ? "PASS" : "WARN (LOW)",
+                BTN_PIN, (digitalRead(BTN_PIN) == HIGH) ? "HIGH" : "LOW");
+  Serial.println("==================================\n");
+}
+
+void monitorMicLevel(int seconds) {
+  if (!startMicI2S()) return;
+  warmupMicAndLatchSlot();
+  Serial.printf("[MIC] Slot=%s | Listening %ds (aim for 8k-24k peaks)...\n",
+                micSlotLatched ? (activeMicSlot ? "R" : "L") : "auto", seconds);
+
+  uint32_t endMs = millis() + (seconds * 1000);
+  int32_t maxPeak = 0;
+  while (millis() < endMs) {
+    int32_t avg = 0, pk = 0;
+    readMicChunkFiltered(chunkMono, CHUNK_FRAMES, &avg, &pk);
+    if (pk > maxPeak) maxPeak = pk;
+    int bars = min(30, (int)(pk / 800));
+    Serial.printf("Avg:%5ld | Peak:%5ld ", avg, pk);
+    for (int i = 0; i < bars; i++) Serial.print('#');
+    Serial.println();
+    delay(40);
+  }
+  stopI2S();
+  Serial.printf("[MIC] MaxPeak=%ld %s\n",
+                maxPeak, (maxPeak >= 30000) ? "(CLIPPING - raise MIC_SHIFT)" : "(OK)");
+}
+
+void testOfflineLoopback() {
+  if (!startMicI2S()) return;
+  setLedState(STATE_LISTENING);
+  showWrappedScreen("LOOPBACK (3s)", "Speak normally into\nthe microphone...");
+  warmupMicAndLatchSlot();
+
+  int16_t* out = (int16_t*)(recBuffer + WAV_HEADER_SIZE);
+  uint32_t targetSamples = REC_RATE * 3;
+  uint32_t samples = 0;
+  int32_t rawPeak = 0, chunkPeak = 0;
+
+  while (samples < targetSamples) {
+    uint32_t got = readMicChunkFiltered(chunkMono, CHUNK_FRAMES, nullptr, &chunkPeak);
+    if (got == 0) continue;
+    uint32_t toCopy = min(got, targetSamples - samples);
+    memcpy(out + samples, chunkMono, toCopy * sizeof(int16_t));
+    if (chunkPeak > rawPeak) rawPeak = chunkPeak;
+    samples += toCopy;
+  }
+  stopI2S();
+
+  float normGain = normalizeCapturedPcm(out, samples, rawPeak);
+  Serial.printf("[LOOPBACK] %.2fs | Slot:%s | RawPeak:%ld | Norm:%.2fx\n",
+                (float)samples / REC_RATE,
+                micSlotLatched ? (activeMicSlot ? "R" : "L") : "auto",
+                rawPeak, normGain);
+
+  setLedState(STATE_SPEAKING);
+  showWrappedScreen("LOOPBACK PLAY", "Playing back...");
+  if (startSpeakerPDM()) {
+    int16_t triplet[3];
+    size_t written = 0;
+    for (uint32_t i = 0; i < samples; i++) {
+      triplet[0] = triplet[1] = triplet[2] = out[i];
+      i2s_write(I2S_NUM_0, triplet, sizeof(triplet), &written, portMAX_DELAY);
+    }
+    int16_t zeros[256] = {0};
+    for (int i = 0; i < 16; i++) i2s_write(I2S_NUM_0, zeros, sizeof(zeros), &written, portMAX_DELAY);
+    i2s_zero_dma_buffer(I2S_NUM_0);
+    stopI2S();
+  }
+  showIdleScreen();
+}
+
+void printHelp() {
+  Serial.println("--- COMMANDS ---");
+  Serial.println("  s -> System audit");
+  Serial.println("  t -> Speaker chime");
+  Serial.println("  m -> Mic meter (3s)");
+  Serial.println("  r -> Offline loopback (3s)");
+  Serial.println("  p -> Replay last TTS");
+  Serial.println("  h -> Help");
+  Serial.println("----------------");
+}
+
+void handleSerialCommands() {
+  while (Serial.available() > 0) {
+    char cmd = tolower(Serial.read());
+    if (cmd == '\n' || cmd == '\r' || cmd == ' ') continue;
+    switch (cmd) {
+      case 's': runStatusAudit(); break;
+      case 't': playStartupChime(); break;
+      case 'm': monitorMicLevel(3); showIdleScreen(); break;
+      case 'r': testOfflineLoopback(); break;
+      case 'p': playLastTts(); showIdleScreen(); break;
+      case 'h': printHelp(); break;
+      default: break;
+    }
+  }
+}
+
+// ============================================================================
+// 11. SETUP & MAIN LOOP
+// ============================================================================
+void setup() {
+  Serial.begin(115200);
+  delay(600);
+  pinMode(BTN_PIN, INPUT_PULLUP);
+
+  rgb48.begin(); rgb48.setBrightness(65);
+  rgb38.begin(); rgb38.setBrightness(65);
+  setLedState(STATE_BOOTING);
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(400000); // Fast-mode I2C for snappy OLED updates
+  for (byte addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0 && (addr == 0x3C || addr == 0x3D)) {
+      oledAddr = addr;
+      break;
+    }
+  }
+  oledOK = display.begin(SSD1306_SWITCHCAPVCC, oledAddr);
+  showWrappedScreen("BOOTING...", "Initializing PSRAM\nand peripherals...");
+
+  if (psramFound()) {
+    recBuffer = (uint8_t*)ps_malloc(MAX_REC_BYTES + WAV_HEADER_SIZE);
+ttsBuffer = (uint8_t*)ps_malloc(MAX_TTS_BYTES);
+  }
+if (!recBuffer || !ttsBuffer) {
+    setLedState(STATE_ERROR);
+    showWrappedScreen("PSRAM ERROR", "Enable Tools -> PSRAM\n-> OPI PSRAM");
+    Serial.println("[FATAL] PSRAM allocation failed.");
+    while (true) delay(1000);
+  }
+
+  dht.begin();
+  SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI, SPI_CS);
+  sdAvailable = SD.begin(SPI_CS);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  lastWifiAttemptMs = millis();
+
+  runStatusAudit();
+  playStartupChime();
+  printHelp();
+  showIdleScreen();
+  Serial.println("READY: Hold GPIO 7 to speak.");
+}
+
+void loop() {
+  maintainWiFi();
+  handleSerialCommands();
+
+  // Refresh idle OLED clock/sensor every 30 s
+  if (millis() - lastEnvRefreshMs >= ENV_REFRESH_MS) {
+    showIdleScreen();
+  }
+
+  if (digitalRead(BTN_PIN) == LOW) {
+    delay(20); // Debounce
+    if (digitalRead(BTN_PIN) == LOW) {
+      if (WiFi.status() != WL_CONNECTED) {
+        setLedState(STATE_OFFLINE);
+        showWrappedScreen("NO WI-FI", "Connecting to network\nin background...");
+        delay(800);
+        showIdleScreen();
+        return;
+      }
+      if (!keysConfigured()) {
+        setLedState(STATE_ERROR);
+        showWrappedScreen("KEY MISSING", "Add GROQ_API_KEY and\nWIT_API_TOKEN.");
+        delay(1200);
+        showIdleScreen();
+        return;
+      }
+      handleVoiceInteraction();
+    }
+  } else {
+    delay(10);
+  }
+}
